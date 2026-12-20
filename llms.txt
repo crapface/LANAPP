@@ -1,0 +1,34 @@
+# LanApp
+
+> AI-native, zero-dependency homelab network atlas, LAN inventory scanner, and lightweight Sentinel in a single Python file and single HTML5 UI.
+
+## Summary
+LanApp is a self-hosted homelab application for Linux (Python 3 stdlib + SQLite) that discovers LAN and Tailscale devices, organizes them into logical network zones, tracks new-device / IP-change / closed-port Sentinel alerts, and embeds a tool-calling AI assistant capable of operating all aspects of the app.
+
+## Ideal Use Cases
+- Self-hosted homelab LAN discovery & logical network mapping
+- Local AI / Ollama / OpenClaw / OpenAI-compatible network assistant
+- Lightweight replacement or companion for LAN Sentinel tools (trust whitelist, alerts, stale host tracking)
+- Zero-build, zero-Docker, single-binary-like Python deployment on Raspberry Pi, Proxmox LXC/VM, or Linux servers
+
+## Key Files
+- `lanapp.py`: Backend HTTP server, SQLite schema, nmap/ARP/Tailscale scanner, Sentinel alerts, universal AI provider model query, and 17-tool AI agent.
+- `web/index.html`: Self-contained light-theme UI (Logical Zone Map, Hierarchy Tree SVG, Tailscale Mesh, Asset Inventory, Activity & Sentinel Alerts, Hardware Profiles, Host Inspector Drawer, Settings & Model Explorer).
+- `ieee-oui-refresh.py`: Standalone IEEE MA-L/MA-M/MA-S OUI vendor table updater.
+- `lanapp.service.example`: Ready-to-use systemd service unit.
+- `README.md`: Setup, environment variables, and full REST API documentation.
+
+## Core Capabilities
+- **Network Discovery**: ARP + nmap + mDNS/DNS + Tailscale peer correlation + IEEE OUI vendor lookup.
+- **Logical Zones**: Router, Core Infrastructure & Servers, AI & Compute (Ollama/OpenClaw), Raspberry Pi & Edge, Peripherals & Clients, IoT & Smart Home, Media & Entertainment, Unclassified.
+- **Persistent Identity**: MAC-keyed labels, tags, manual role overrides (`device_type_override`), and operator trust whitelist (`trusted`).
+- **Sentinel Alerts & Activity**: Automatic detection of new untrusted MACs, IP address moves, and closed ports with acknowledgment.
+- **Host Actions**: Live ICMP ping with RTT stats, Wake-on-LAN magic packet, full 1-65535 TCP port scan, clickable HTTP/HTTPS service links.
+- **Multi-Provider AI & Model Explorer**: Supports Ollama, OpenAI, Anthropic, Google Gemini, OpenRouter, Groq, Together, Mistral, xAI, OpenClaw, and any OpenAI-compatible API; includes `POST /api/providers/models` to query live available models.
+- **Agent Tools (17)**: `list_hosts`, `get_host_details`, `find_tagged`, `set_host_label`, `hostname_lookup`, `reverse_dns`, `ping`, `port_scan`, `wake_on_lan`, `trigger_lan_scan`, `get_activity_and_alerts`, `acknowledge_alerts`, `get_or_set_retention`, `list_stale_hosts`, `manage_static_hosts`, `list_hardware_profiles`, `query_provider_models`.
+
+## Quick Start
+```bash
+sudo python3 lanapp.py
+# UI available at http://127.0.0.1:8765/
+```

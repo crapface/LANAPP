@@ -1,0 +1,8 @@
+lanapp_data/
+__pycache__/
+*.pyc
+*.bak*
+.venv/
+.env
+*.db
+*.log
