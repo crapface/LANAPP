@@ -22,10 +22,11 @@ LanApp is a self-hosted homelab application for Linux (Python 3 stdlib + SQLite)
 - **Network Discovery**: ARP + nmap + mDNS/DNS + Tailscale peer correlation + IEEE OUI vendor lookup.
 - **Logical Zones**: Router, Core Infrastructure & Servers, AI & Compute (Ollama/OpenClaw), Raspberry Pi & Edge, Peripherals & Clients, IoT & Smart Home, Media & Entertainment, Unclassified.
 - **Persistent Identity**: MAC-keyed labels, tags, manual role overrides (`device_type_override`), and operator trust whitelist (`trusted`).
-- **Sentinel Alerts & Activity**: Automatic detection of new untrusted MACs, IP address moves, and closed ports with acknowledgment.
+- **Sentinel Alerts, Scheduler & Hygiene Audit**: Automatic detection of new untrusted MACs, IP moves, closed ports, and bounded 30s passive plaintext-HTTP hygiene audits (redacted); built-in scan scheduler (`manual`/`interval`/`randomized`) and SMTP/webhook notifications.
 - **Host Actions**: Live ICMP ping with RTT stats, Wake-on-LAN magic packet, full 1-65535 TCP port scan, clickable HTTP/HTTPS service links.
 - **Multi-Provider AI & Model Explorer**: Supports Ollama, OpenAI, Anthropic, Google Gemini, OpenRouter, Groq, Together, Mistral, xAI, OpenClaw, and any OpenAI-compatible API; includes `POST /api/providers/models` to query live available models.
-- **Agent Tools (17)**: `list_hosts`, `get_host_details`, `find_tagged`, `set_host_label`, `hostname_lookup`, `reverse_dns`, `ping`, `port_scan`, `wake_on_lan`, `trigger_lan_scan`, `get_activity_and_alerts`, `acknowledge_alerts`, `get_or_set_retention`, `list_stale_hosts`, `manage_static_hosts`, `list_hardware_profiles`, `query_provider_models`.
+- **Native MCP Server (`POST /mcp`)**: Streamable HTTP JSON-RPC 2.0 endpoint (`initialize`, `ping`, `tools/list`, `tools/call`) with optional `X-API-Key`/`Bearer` auth exposing all 19 tools to external AI agents.
+- **Agent & MCP Tools (19)**: `list_hosts`, `get_host_details`, `find_tagged`, `set_host_label`, `hostname_lookup`, `reverse_dns`, `ping`, `port_scan`, `wake_on_lan`, `trigger_lan_scan`, `get_activity_and_alerts`, `acknowledge_alerts`, `get_or_set_retention`, `list_stale_hosts`, `manage_static_hosts`, `list_hardware_profiles`, `query_provider_models`, `manage_scan_schedule`, `hygiene_audit`.
 
 ## Quick Start
 ```bash

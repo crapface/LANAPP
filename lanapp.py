@@ -9,16 +9,17 @@ Log:     ./lanapp_data/lanapp.log
 Stdlib only. Uses external `nmap` and `tailscale` binaries if present.
 Linux amd64 / arm64 / armv7.
 """
-import os, sys, json, time, sqlite3, socket, subprocess, threading, ipaddress, re
+import os, sys, json, time, sqlite3, socket, subprocess, threading, ipaddress, re, random, secrets, smtplib, ssl, shutil
 import xml.etree.ElementTree as ET
 import urllib.request, urllib.error, urllib.parse
 import shlex
+from email.message import EmailMessage
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "1.8.1"
+VERSION = "1.9.0"
 PORT = int(os.environ.get("LANAPP_PORT", "8765"))
 HOST = os.environ.get("LANAPP_HOST", "0.0.0.0")  # bind all by default; override w/ env
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1402,6 +1403,35 @@ CURATED_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "manage_scan_schedule",
+            "description": "Read or update LanApp's automatic scan schedule (mode: manual, interval, or randomized; interval_minutes; max_per_day). Omit arguments to read current schedule.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "description": "manual, interval, or randomized"},
+                    "interval_minutes": {"type": "integer", "description": "Interval in minutes (for interval mode, 10-1440)"},
+                    "max_per_day": {"type": "integer", "description": "Max scans per day (for randomized mode, 1-48)"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "hygiene_audit",
+            "description": "Run or inspect the bounded 30-second passive plaintext-HTTP hygiene audit (60s cooldown, redacted findings).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "description": "status, start, or stop"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "find_tagged",
             "description": "Find hosts carrying a tag or label. Use to answer 'what is tagged laptop' or 'find the office laptop'.",
             "parameters": {
@@ -1866,6 +1896,8 @@ AGENT_TOOL_FUNCS = {
     "query_provider_models": agent_tool_query_models,
     "manage_static_hosts": agent_tool_static_hosts,
     "list_hardware_profiles": agent_tool_profiles,
+    "manage_scan_schedule": lambda a=None: json.dumps({"ok": True, "schedule": set_schedule(a) if (a and any(k in a for k in ("mode","interval_minutes","max_per_day"))) else get_schedule()}),
+    "hygiene_audit": lambda a=None: json.dumps(hygiene_control((a or {}).get("action") or "status")[1]),
 }
 
 
@@ -1984,7 +2016,8 @@ def agentic_chat(question_or_messages, max_tokens=512, max_iters=AGENT_MAX_ITERS
         "list_hosts, get_host_details, hostname_lookup, reverse_dns, ping, port_scan, wake_on_lan, "
         "trigger_lan_scan, set_host_label (label, tags, device_type role override, and Sentinel trusted whitelist), "
         "find_tagged, get_activity_and_alerts, acknowledge_alerts, get_or_set_retention, "
-        "list_stale_hosts, manage_static_hosts, list_hardware_profiles, and query_provider_models. "
+        "list_stale_hosts, manage_static_hosts, list_hardware_profiles, query_provider_models, "
+        "manage_scan_schedule, and hygiene_audit. "
         "Always use your tools directly to answer questions or perform actions — never claim you lack access "
         "when a tool exists. Never auto-trust an unknown MAC unless the user explicitly asks to trust it. Be concise.")
     if isinstance(question_or_messages, list):
@@ -2648,6 +2681,7 @@ def _record_scan_alerts(c, scan_id, ts):
     cur_obs = list(c.execute(
         """SELECT o.mac, o.ip, o.hostname, h.vendor, h.label, h.first_seen, h.trusted
            FROM observations o JOIN hosts h ON h.mac=o.mac WHERE o.scan_id=?""", (scan_id,)))
+    new_alerts = []
     for r in cur_obs:
         mac = r["mac"]
         if mac.startswith("NOMAC-"):
@@ -2655,17 +2689,25 @@ def _record_scan_alerts(c, scan_id, ts):
         ip = r["ip"]
         name = (r["label"] or r["hostname"] or r["vendor"] or ip)
         if mac not in prev_obs and r["first_seen"] == ts and not r["trusted"]:
+            summary = f"New device joined: {name} ({ip})"
             c.execute("""INSERT INTO alerts(ts, kind, mac, ip, summary, details, acknowledged)
                          VALUES(?,?,?,?,?,?,0)""",
-                      (ts, "new_device", mac, ip,
-                       f"New device joined: {name} ({ip})",
+                      (ts, "new_device", mac, ip, summary,
                        json.dumps({"vendor": r["vendor"] or "", "hostname": r["hostname"] or ""})))
+            new_alerts.append(summary)
         elif mac in prev_obs and prev_obs[mac] != ip:
+            summary = f"IP changed for {name}: {prev_obs[mac]} -> {ip}"
             c.execute("""INSERT INTO alerts(ts, kind, mac, ip, summary, details, acknowledged)
                          VALUES(?,?,?,?,?,?,0)""",
-                      (ts, "ip_change", mac, ip,
-                       f"IP changed for {name}: {prev_obs[mac]} -> {ip}",
+                      (ts, "ip_change", mac, ip, summary,
                        json.dumps({"old_ip": prev_obs[mac], "new_ip": ip})))
+            new_alerts.append(summary)
+    if new_alerts:
+        threading.Thread(
+            target=notify_alerts,
+            args=("LanApp Sentinel Alert", "\n".join(f"- {s}" for s in new_alerts)),
+            daemon=True,
+        ).start()
 
 
 def alerts_payload(unack_only=False):
@@ -2801,6 +2843,382 @@ def send_wol(mac):
         return {"ok": False, "error": str(e)}
 
 
+# ------------------------------------------------- Sentinel: Scheduler, SMTP, Hygiene, MCP ----
+def get_schedule():
+    today = datetime.utcnow().strftime("%Y-%m-%d")
+    s = settings_get("scan_schedule", {}) or {}
+    mode = s.get("mode") if s.get("mode") in ("manual", "interval", "randomized") else "manual"
+    interval = max(10, min(1440, int(s.get("interval_minutes") or 180)))
+    max_day = max(1, min(48, int(s.get("max_per_day") or 8)))
+    runs_date = s.get("runs_date") or today
+    runs_today = int(s.get("runs_today") or 0) if runs_date == today else 0
+    next_ts = int(s.get("next_run_ts") or 0)
+    return {
+        "mode": mode, "interval_minutes": interval, "max_per_day": max_day,
+        "next_run_ts": next_ts, "runs_today": runs_today, "runs_date": today,
+    }
+
+
+def _compute_next_run(s):
+    now = int(time.time())
+    if s["mode"] == "manual":
+        return 0
+    if s["mode"] == "interval":
+        return now + s["interval_minutes"] * 60
+    # randomized: spread across the day up to max_per_day
+    avg_min = max(20, int(1440 / max(1, s["max_per_day"])))
+    lo = max(15, int(avg_min * 0.5))
+    hi = max(lo + 10, int(avg_min * 1.4))
+    return now + random.randint(lo, hi) * 60
+
+
+def set_schedule(patch):
+    cur = get_schedule()
+    if isinstance(patch, dict):
+        if patch.get("mode") in ("manual", "interval", "randomized"):
+            cur["mode"] = patch["mode"]
+        if patch.get("interval_minutes") is not None:
+            try: cur["interval_minutes"] = max(10, min(1440, int(patch["interval_minutes"])))
+            except Exception: pass
+        if patch.get("max_per_day") is not None:
+            try: cur["max_per_day"] = max(1, min(48, int(patch["max_per_day"])))
+            except Exception: pass
+    cur["next_run_ts"] = _compute_next_run(cur)
+    settings_set("scan_schedule", cur)
+    return cur
+
+
+def _scheduler_loop():
+    while True:
+        time.sleep(30)
+        try:
+            s = get_schedule()
+            if s["mode"] == "manual":
+                continue
+            now = int(time.time())
+            if s["next_run_ts"] == 0:
+                s["next_run_ts"] = _compute_next_run(s)
+                settings_set("scan_schedule", s)
+                continue
+            if now >= s["next_run_ts"] and not SCAN_STATE.get("running"):
+                if s["mode"] == "randomized" and s["runs_today"] >= s["max_per_day"]:
+                    # wait until next UTC day
+                    s["next_run_ts"] = now + 3600
+                    settings_set("scan_schedule", s)
+                    continue
+                s["runs_today"] += 1
+                s["next_run_ts"] = _compute_next_run(s)
+                settings_set("scan_schedule", s)
+                log(f"scheduler: triggering {s['mode']} scan (run #{s['runs_today']} today)")
+                threading.Thread(target=run_scan, daemon=True).start()
+        except Exception as e:
+            log(f"scheduler error: {e}")
+
+
+def get_smtp(include_secret=False):
+    raw = settings_get("smtp_config", {}) or {}
+    cfg = {
+        "enabled": bool(raw.get("enabled")),
+        "host": (raw.get("host") or "").strip(),
+        "port": int(raw.get("port") or 587),
+        "security": raw.get("security") if raw.get("security") in ("starttls", "ssl", "none") else "starttls",
+        "username": (raw.get("username") or "").strip(),
+        "password": (raw.get("password") or "") if include_secret else "",
+        "has_password": bool(raw.get("password")),
+        "from_addr": (raw.get("from_addr") or "").strip(),
+        "to_addrs": (raw.get("to_addrs") or "").strip(),
+        "webhook_url": (raw.get("webhook_url") or "").strip(),
+    }
+    return cfg
+
+
+def set_smtp(patch):
+    cur = get_smtp(include_secret=True)
+    if isinstance(patch, dict):
+        for k in ("host", "username", "from_addr", "to_addrs", "webhook_url"):
+            if k in patch and patch[k] is not None:
+                cur[k] = str(patch[k]).strip()
+        if "enabled" in patch:
+            cur["enabled"] = bool(patch["enabled"])
+        if "port" in patch and patch["port"] is not None:
+            try: cur["port"] = max(1, min(65535, int(patch["port"])))
+            except Exception: pass
+        if patch.get("security") in ("starttls", "ssl", "none"):
+            cur["security"] = patch["security"]
+        if patch.get("clear_password"):
+            cur["password"] = ""
+        elif patch.get("password"):
+            cur["password"] = str(patch["password"])
+    cur.pop("has_password", None)
+    settings_set("smtp_config", cur)
+    return get_smtp(include_secret=False)
+
+
+def notify_alerts(subject, body, force=False):
+    cfg = get_smtp(include_secret=True)
+    if not force and not cfg["enabled"]:
+        return {"ok": False, "error": "Notifications disabled"}
+    res = {"ok": True, "sent_email": False, "sent_webhook": False, "errors": []}
+    # Email via SMTP
+    if cfg["host"] and cfg["to_addrs"]:
+        try:
+            msg = EmailMessage()
+            msg["Subject"] = subject
+            msg["From"] = cfg["from_addr"] or cfg["username"] or "lanapp@localhost"
+            msg["To"] = cfg["to_addrs"]
+            msg.set_content(body)
+            if cfg["security"] == "ssl":
+                srv = smtplib.SMTP_SSL(cfg["host"], cfg["port"], timeout=20, context=ssl.create_default_context())
+            else:
+                srv = smtplib.SMTP(cfg["host"], cfg["port"], timeout=20)
+                if cfg["security"] == "starttls":
+                    srv.starttls(context=ssl.create_default_context())
+            with srv:
+                if cfg["username"] and cfg["password"]:
+                    srv.login(cfg["username"], cfg["password"])
+                srv.send_message(msg)
+            res["sent_email"] = True
+        except Exception as e:
+            res["errors"].append(f"SMTP: {e}")
+    # Optional Webhook POST
+    if cfg["webhook_url"]:
+        try:
+            payload = json.dumps({"title": subject, "message": body, "source": f"LanApp v{VERSION}"}).encode()
+            req = urllib.request.Request(
+                cfg["webhook_url"], data=payload,
+                headers={"Content-Type": "application/json", "User-Agent": f"LanApp/{VERSION}"}
+            )
+            with urllib.request.urlopen(req, timeout=15) as r:
+                r.read()
+            res["sent_webhook"] = True
+        except Exception as e:
+            res["errors"].append(f"Webhook: {e}")
+    if not res["sent_email"] and not res["sent_webhook"]:
+        res["ok"] = False
+        if not res["errors"]:
+            res["errors"].append("Configure SMTP host/recipients or a webhook URL first")
+    elif res["errors"]:
+        res["ok"] = False
+    res["error"] = "; ".join(res["errors"])
+    return res
+
+
+HYGIENE_LOCK = threading.Lock()
+HYGIENE_STATE = {
+    "state": "idle",
+    "started_at": None,
+    "finished_at": None,
+    "last_start_ts": 0,
+    "duration_sec": 30,
+    "cooldown_sec": 60,
+    "findings": [],
+    "packets_inspected": 0,
+    "error": "",
+    "proc": None,
+}
+
+HYGIENE_RULES = [
+    ("http_basic_auth", re.compile(r"Authorization:\s*Basic\s+([A-Za-z0-9+/=]{6,})", re.I)),
+    ("http_bearer_token", re.compile(r"Authorization:\s*Bearer\s+([A-Za-z0-9._\-]{8,})", re.I)),
+    ("http_api_key_hdr", re.compile(r"X-API-Key:\s*([^\s\r\n]{6,})", re.I)),
+    ("plaintext_password_param", re.compile(r"(?:^|[&?\s])(?:password|passwd|pwd)=([^&\s\r\n]{4,})", re.I)),
+    ("plaintext_token_param", re.compile(r"(?:^|[&?\s])(?:api_key|apikey|token|secret)=([^&\s\r\n]{6,})", re.I)),
+]
+
+
+def _redact_secret(val):
+    s = str(val or "")
+    if len(s) <= 4:
+        return "****"
+    return s[:2] + "****" + s[-2:]
+
+
+def _hygiene_worker():
+    tcpdump = shutil.which("tcpdump")
+    if not tcpdump:
+        with HYGIENE_LOCK:
+            HYGIENE_STATE["state"] = "idle"
+            HYGIENE_STATE["error"] = "tcpdump not installed on host"
+            HYGIENE_STATE["finished_at"] = now_iso()
+        return
+    cmd = [
+        tcpdump, "-i", "any", "-nn", "-A", "-s", "1500", "-l",
+        "tcp and (port 80 or port 8080 or port 8000 or port 8081 or port 3000 or port 5000)"
+    ]
+    seen_keys = set()
+    findings = []
+    pkts = 0
+    cur_src, cur_dst, cur_port = "", "", 80
+    hdr_re = re.compile(r"IP\s+(\d+\.\d+\.\d+\.\d+)\.(\d+)\s+>\s+(\d+\.\d+\.\d+\.\d+)\.(\d+):")
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace")
+        with HYGIENE_LOCK:
+            HYGIENE_STATE["proc"] = proc
+        deadline = time.time() + HYGIENE_STATE["duration_sec"]
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                break
+            line = proc.stdout.readline() if proc.stdout else ""
+            if not line:
+                time.sleep(0.05)
+                continue
+            hm = hdr_re.search(line)
+            if hm:
+                pkts += 1
+                cur_src, cur_dst, cur_port = hm.group(1), hm.group(3), int(hm.group(4))
+                continue
+            for rule_name, rx in HYGIENE_RULES:
+                m = rx.search(line)
+                if m:
+                    redacted = _redact_secret(m.group(1))
+                    key = (rule_name, cur_src, cur_dst, cur_port)
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        f = {
+                            "ts": now_iso(), "rule": rule_name,
+                            "src_ip": cur_src, "dst_ip": cur_dst, "port": cur_port,
+                            "redacted": redacted,
+                        }
+                        findings.append(f)
+                        with HYGIENE_LOCK:
+                            HYGIENE_STATE["findings"] = list(findings)
+        if proc.poll() is None:
+            proc.terminate()
+            try: proc.wait(timeout=2)
+            except Exception: proc.kill()
+    except Exception as e:
+        with HYGIENE_LOCK:
+            HYGIENE_STATE["error"] = str(e)
+    finally:
+        with HYGIENE_LOCK:
+            HYGIENE_STATE["state"] = "idle"
+            HYGIENE_STATE["proc"] = None
+            HYGIENE_STATE["packets_inspected"] = pkts
+            HYGIENE_STATE["findings"] = findings
+            HYGIENE_STATE["finished_at"] = now_iso()
+        if findings:
+            with db() as c:
+                for f in findings:
+                    c.execute("""INSERT INTO alerts(ts, kind, mac, ip, summary, details, acknowledged)
+                                 VALUES(?,?,?,?,?,?,0)""",
+                              (f["ts"], "leak", "", f["dst_ip"] or f["src_ip"],
+                               f"Plaintext HTTP hygiene finding ({f['rule']}) on {f['dst_ip']}:{f['port']}",
+                               json.dumps({"rule": f["rule"], "src_ip": f["src_ip"], "dst_ip": f["dst_ip"],
+                                           "port": f["port"], "match": f["redacted"]})))
+
+
+def hygiene_control(action="status"):
+    act = (action or "status").strip().lower()
+    with HYGIENE_LOCK:
+        if act == "start":
+            if HYGIENE_STATE["state"] == "running":
+                return (200, _hygiene_public())
+            since = time.time() - HYGIENE_STATE["last_start_ts"]
+            if HYGIENE_STATE["last_start_ts"] and since < HYGIENE_STATE["cooldown_sec"]:
+                retry = int(HYGIENE_STATE["cooldown_sec"] - since) + 1
+                return (429, {"ok": False, "error": f"Cooldown active; retry in {retry}s", "retry_after": retry})
+            HYGIENE_STATE["state"] = "running"
+            HYGIENE_STATE["started_at"] = now_iso()
+            HYGIENE_STATE["finished_at"] = None
+            HYGIENE_STATE["last_start_ts"] = time.time()
+            HYGIENE_STATE["findings"] = []
+            HYGIENE_STATE["packets_inspected"] = 0
+            HYGIENE_STATE["error"] = ""
+            threading.Thread(target=_hygiene_worker, daemon=True).start()
+            return (200, _hygiene_public())
+        if act == "stop":
+            proc = HYGIENE_STATE.get("proc")
+            if proc and proc.poll() is None:
+                try: proc.terminate()
+                except Exception: pass
+            HYGIENE_STATE["state"] = "idle"
+            return (200, _hygiene_public())
+        return (200, _hygiene_public())
+
+
+def _hygiene_public():
+    return {
+        "ok": True,
+        "state": HYGIENE_STATE["state"],
+        "started_at": HYGIENE_STATE["started_at"],
+        "finished_at": HYGIENE_STATE["finished_at"],
+        "duration_sec": HYGIENE_STATE["duration_sec"],
+        "packets_inspected": HYGIENE_STATE["packets_inspected"],
+        "findings": HYGIENE_STATE["findings"],
+        "error": HYGIENE_STATE["error"],
+    }
+
+
+def get_mcp_config(include_key=False):
+    raw = settings_get("mcp_config", {}) or {}
+    key = raw.get("api_key") or ""
+    return {
+        "require_auth": bool(raw.get("require_auth")),
+        "has_key": bool(key),
+        "api_key": key if include_key else "",
+        "endpoint": "/mcp",
+        "tools_count": len(CURATED_TOOLS),
+    }
+
+
+def handle_mcp_jsonrpc(req_obj, headers):
+    """Streamable HTTP JSON-RPC 2.0 MCP server exposing all LanApp + Sentinel tools."""
+    cfg = get_mcp_config(include_key=True)
+    if cfg["require_auth"] and cfg["api_key"]:
+        provided = (headers.get("X-API-Key") or "").strip()
+        if not provided:
+            auth = (headers.get("Authorization") or "").strip()
+            if auth.lower().startswith("bearer "):
+                provided = auth[7:].strip()
+        if not provided or not secrets.compare_digest(provided, cfg["api_key"]):
+            return (401, {"jsonrpc": "2.0", "id": req_obj.get("id"),
+                          "error": {"code": -32001, "message": "Unauthorized: invalid or missing API key"}})
+
+    rid = req_obj.get("id")
+    method = req_obj.get("method") or ""
+    params = req_obj.get("params") or {}
+
+    if method == "initialize":
+        return (200, {"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "lanapp", "version": VERSION},
+        }})
+    if method == "notifications/initialized":
+        return (200, {"jsonrpc": "2.0", "id": rid, "result": {}})
+    if method == "ping":
+        return (200, {"jsonrpc": "2.0", "id": rid, "result": {}})
+    if method == "tools/list":
+        tools = []
+        for t in CURATED_TOOLS:
+            fn = t["function"]
+            tools.append({
+                "name": fn["name"],
+                "description": fn["description"],
+                "inputSchema": fn["parameters"],
+            })
+        return (200, {"jsonrpc": "2.0", "id": rid, "result": {"tools": tools}})
+    if method == "tools/call":
+        tname = params.get("name") or ""
+        targs = params.get("arguments") or {}
+        fn = AGENT_TOOL_FUNCS.get(tname)
+        if not fn:
+            return (200, {"jsonrpc": "2.0", "id": rid,
+                          "error": {"code": -32602, "message": f"Unknown tool: {tname}"}})
+        try:
+            res = fn(targs)
+            return (200, {"jsonrpc": "2.0", "id": rid, "result": {
+                "content": [{"type": "text", "text": str(res)}],
+            }})
+        except Exception as e:
+            return (200, {"jsonrpc": "2.0", "id": rid, "result": {
+                "isError": True,
+                "content": [{"type": "text", "text": f"Tool error: {e}"}],
+            }})
+    return (200, {"jsonrpc": "2.0", "id": rid,
+                  "error": {"code": -32601, "message": f"Method not found: {method}"}})
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass  # silence default per-request log
@@ -2840,6 +3258,15 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/alerts":
             unack = "unack=1" in (u.query or "")
             return self._send(200, alerts_payload(unack_only=unack))
+        if p == "/api/schedule":
+            return self._send(200, {"ok": True, "schedule": get_schedule()})
+        if p == "/api/smtp":
+            return self._send(200, {"ok": True, "smtp": get_smtp(include_secret=False)})
+        if p == "/api/hygiene":
+            code, payload = hygiene_control("status")
+            return self._send(code, payload)
+        if p == "/api/mcp_info":
+            return self._send(200, {"ok": True, "mcp": get_mcp_config(include_key=False)})
         if p == "/api/profiles":
             return self._send(200, profiles_payload())
         if p.startswith("/api/mac/"):
@@ -3117,6 +3544,55 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     return self._send(400, {"error": "provide id or all:true"})
             return self._send(200, {"ok": True})
+        if p == "/api/schedule":
+            length = int(self.headers.get("Content-Length","0"))
+            try: body = json.loads(self.rfile.read(length).decode() or "{}")
+            except Exception as e: return self._send(400, {"error": f"bad json: {e}"})
+            return self._send(200, {"ok": True, "schedule": set_schedule(body)})
+        if p == "/api/smtp":
+            length = int(self.headers.get("Content-Length","0"))
+            try: body = json.loads(self.rfile.read(length).decode() or "{}")
+            except Exception as e: return self._send(400, {"error": f"bad json: {e}"})
+            return self._send(200, {"ok": True, "smtp": set_smtp(body)})
+        if p == "/api/smtp/test":
+            res = notify_alerts(
+                f"LanApp v{VERSION} Test Notification",
+                f"This is a test alert from LanApp v{VERSION} at {now_iso()}.",
+                force=True,
+            )
+            return self._send(200, res)
+        if p == "/api/hygiene":
+            length = int(self.headers.get("Content-Length","0"))
+            try: body = json.loads(self.rfile.read(length).decode() or "{}")
+            except Exception: body = {}
+            code, payload = hygiene_control(body.get("action") or "status")
+            return self._send(code, payload)
+        if p == "/api/mcp_info":
+            length = int(self.headers.get("Content-Length","0"))
+            try: body = json.loads(self.rfile.read(length).decode() or "{}")
+            except Exception as e: return self._send(400, {"error": f"bad json: {e}"})
+            cur = get_mcp_config(include_key=True)
+            new_key = None
+            if body.get("rotate_key"):
+                new_key = "lan_" + secrets.token_hex(20)
+                cur["api_key"] = new_key
+            if "require_auth" in body:
+                cur["require_auth"] = bool(body["require_auth"])
+                if cur["require_auth"] and not cur["api_key"]:
+                    new_key = "lan_" + secrets.token_hex(20)
+                    cur["api_key"] = new_key
+            settings_set("mcp_config", {"require_auth": cur["require_auth"], "api_key": cur["api_key"]})
+            out = {"ok": True, "mcp": get_mcp_config(include_key=False)}
+            if new_key:
+                out["generated_key"] = new_key
+            return self._send(200, out)
+        if p == "/mcp":
+            length = int(self.headers.get("Content-Length","0"))
+            try: req_obj = json.loads(self.rfile.read(length).decode() or "{}")
+            except Exception as e:
+                return self._send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(e)}})
+            code, payload = handle_mcp_jsonrpc(req_obj, self.headers)
+            return self._send(code, payload)
         if p == "/api/host/ping":
             length = int(self.headers.get("Content-Length","0"))
             try:
@@ -3248,6 +3724,7 @@ def main():
             "rerun with sudo for accurate MAC/vendor data")
     if not NMAP:
         log("WARNING: nmap missing; basic discovery only, no port scans")
+    threading.Thread(target=_scheduler_loop, daemon=True).start()
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     if HOST in ("0.0.0.0", "::"):
         log(f"Listening on http://0.0.0.0:{PORT}/  (all interfaces -- accessible from LAN/Tailscale)")

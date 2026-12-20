@@ -14,13 +14,17 @@ Built for self-hosters and AI-powered homelabs, LanApp discovers every device on
   - **Logical Zone Map:** Automatically groups assets from gateway to endpoints (`Core Infrastructure & Servers`, `AI & Compute`, `Raspberry Pi & Network Edge`, `Peripherals & Clients`, `IoT & Smart Home`, `Media & Entertainment`, `Unclassified`).
   - **Hierarchy Tree & Tailscale Mesh Views:** Clean SVG network diagram and dedicated Tailscale overlay peer grid.
   - **Instant Global Search (`/`):** Search simultaneously by IP, MAC, hostname, human label, tags, vendor, role, or open ports.
-- **Built-In AI Agent (17 Native Tools):**
+- **Built-In AI Agent & Native MCP Server (19 Tools):**
   - Ask natural-language questions about any port, host, or network event via `/api/ask` or the UI.
+  - Native **MCP JSON-RPC 2.0 endpoint** (`POST /mcp`) so external AI agents (Claude, Antigravity, OpenClaw, Cursor, etc.) can directly query inventory, triage alerts, trigger scans, or run hygiene audits — with optional `X-API-Key` / `Bearer` authentication.
   - Supports **Ollama**, **OpenAI**, **Anthropic**, **Google Gemini**, **OpenRouter**, **Groq**, **Together**, **Mistral**, **xAI**, **OpenClaw**, and any **OpenAI-compatible** endpoint.
   - Includes a **Universal AI Provider Model Explorer** (`POST /api/providers/models`) to query live available models from any provider.
-- **Built-In Sentinel Capabilities:**
+- **Full Built-In Sentinel Capabilities:**
   - Operator **Trust Whitelist** (`trusted` flag keyed by MAC).
-  - Automatic **Activity & Sentinel Alerts** for newly joined untrusted MACs, IP moves, and recently closed ports, with one-click acknowledgment.
+  - Automatic **Activity & Sentinel Alerts** for newly joined untrusted MACs, IP moves, closed ports, and plaintext HTTP leaks, with one-click acknowledgment.
+  - **Built-In Scan Scheduler** (`manual`, fixed `interval`, or `randomized` max N/day).
+  - **SMTP & Webhook Alert Notifications** (`GET/POST /api/smtp`, `POST /api/smtp/test`).
+  - **Passive HTTP Hygiene Audit** (`GET/POST /api/hygiene`) — bounded 30-second local capture checking for unencrypted HTTP credentials with 60s cooldown and automatic redaction (`ab****yz`).
   - **Stale Host Detection & Safe Purge** preview.
 - **Persistent Identity & Hardware Profiles:**
   - MAC-keyed human **labels**, **tags**, and **manual role overrides** that survive DHCP IP changes.
@@ -91,14 +95,18 @@ sudo systemctl enable --now lanapp.service
 | `GET` | `/api/profiles` | Hardware profiles (`POST /api/profiles/enrich` to enrich a host) |
 | `GET/POST` | `/api/settings` | Manage AI endpoints, static hosts, and data retention |
 | `POST` | `/api/providers/models` | Query live available models for any AI provider |
+| `GET/POST` | `/api/schedule` | Read or update automatic scan schedule (`manual` / `interval` / `randomized`) |
+| `GET/POST` | `/api/smtp` | Configure SMTP email & webhook alert notifications (`POST /api/smtp/test` to test) |
+| `GET/POST` | `/api/hygiene` | Bounded 30s passive plaintext-HTTP hygiene audit (`status` / `start` / `stop`) |
+| `POST` | `/mcp` | Streamable HTTP JSON-RPC 2.0 MCP server (`initialize`, `ping`, `tools/list`, `tools/call`) |
 | `POST` | `/api/ask` | Multi-turn AI assistant with native tool-calling across the app |
 
 ---
 
-## Built-In AI Agent Tools
+## Built-In AI Agent & MCP Tools (19)
 
-When chatting via `/api/ask`, the configured LLM can invoke:
-`list_hosts`, `get_host_details`, `find_tagged`, `set_host_label` (label, tags, role override, trust), `hostname_lookup`, `reverse_dns`, `ping`, `port_scan`, `wake_on_lan`, `trigger_lan_scan`, `get_activity_and_alerts`, `acknowledge_alerts`, `get_or_set_retention`, `list_stale_hosts`, `manage_static_hosts`, `list_hardware_profiles`, and `query_provider_models`.
+Available to both `/api/ask` and external MCP clients at `POST /mcp`:
+`list_hosts`, `get_host_details`, `find_tagged`, `set_host_label` (label, tags, role override, trust), `hostname_lookup`, `reverse_dns`, `ping`, `port_scan`, `wake_on_lan`, `trigger_lan_scan`, `get_activity_and_alerts`, `acknowledge_alerts`, `get_or_set_retention`, `list_stale_hosts`, `manage_static_hosts`, `list_hardware_profiles`, `query_provider_models`, `manage_scan_schedule`, and `hygiene_audit`.
 
 ---
 

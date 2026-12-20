@@ -1425,11 +1425,15 @@
         <span class="panel-sub" id="activity-sub">New devices, IP changes, and closed ports</span>
       </div>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <button class="btn btn-sm" id="btn-hygiene" title="Run bounded 30s passive plaintext-HTTP hygiene audit">30s Hygiene Audit</button>
         <button class="btn btn-sm" id="btn-ack-all" style="display:none">Acknowledge All</button>
         <button class="btn btn-sm" id="btn-activity-refresh">Refresh</button>
       </div>
     </div>
-    <div class="panel-bd" id="activity-body"></div>
+    <div class="panel-bd">
+      <div id="hygiene-status" style="margin-bottom:12px;display:none"></div>
+      <div id="activity-body"></div>
+    </div>
   </section>
 
   <!-- ASSET INVENTORY -->
@@ -2603,11 +2607,21 @@ function renderChat() {
 
 /* ---------- SETTINGS MODAL ---------- */
 async function openSettings() {
-  const r = await api("GET", "/api/settings");
+  const [r, rSched, rSmtp, rMcp] = await Promise.all([
+    api("GET", "/api/settings"),
+    api("GET", "/api/schedule"),
+    api("GET", "/api/smtp"),
+    api("GET", "/api/mcp_info"),
+  ]);
   const eps = (r.body && r.body.endpoints) || [];
   const disc = (r.body && r.body.discovered) || [];
   const staticHosts = (r.body && r.body.static_hosts) || [];
   const ret = (r.body && r.body.retention) || { scan_days: 120, obs_days: 90, stale_days: 30 };
+  const sched = (rSched.body && rSched.body.schedule) || { mode: "manual", interval_minutes: 180, max_per_day: 8, next_run_ts: 0, runs_today: 0 };
+  const smtp = (rSmtp.body && rSmtp.body.smtp) || { enabled: false, host: "", port: 587, security: "starttls", username: "", has_password: false, from_addr: "", to_addrs: "", webhook_url: "" };
+  const mcp = (rMcp.body && rMcp.body.mcp) || { require_auth: false, has_key: false, endpoint: "/mcp", tools_count: 19 };
+  const mcpUrl = `${location.origin}${mcp.endpoint || "/mcp"}`;
+  const nextRunStr = sched.next_run_ts ? tz(new Date(sched.next_run_ts * 1000).toISOString()) : "Manual only";
 
   const rows = eps.map((e, i) => `
     <tr data-idx="${i}">
@@ -2667,6 +2681,76 @@ async function openSettings() {
         </div>
       </div>
       ${discBlock}
+      <div>
+        <div class="sec-hd">Automatic Scan Schedule</div>
+        <p style="font-size:13px;color:var(--ink-muted);margin-bottom:10px">Run background LAN scans on a fixed interval, randomized daily schedule, or manual-only. Next run: <span class="mono" id="sched-next">${esc(nextRunStr)}</span></p>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:10px">
+          <div class="field">
+            <label for="sched-mode">Mode</label>
+            <select id="sched-mode">
+              <option value="manual" ${sched.mode === "manual" ? "selected" : ""}>Manual</option>
+              <option value="interval" ${sched.mode === "interval" ? "selected" : ""}>Fixed Interval</option>
+              <option value="randomized" ${sched.mode === "randomized" ? "selected" : ""}>Randomized Daily</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="sched-int">Interval (minutes)</label>
+            <input id="sched-int" type="number" min="10" max="1440" value="${esc(sched.interval_minutes)}" />
+          </div>
+          <div class="field">
+            <label for="sched-max">Max Runs / Day</label>
+            <input id="sched-max" type="number" min="1" max="48" value="${esc(sched.max_per_day)}" />
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-sm btn-primary" onclick="saveSchedule()">Save Schedule</button>
+          <span id="sched-out" style="font-size:12px;color:var(--ok)"></span>
+        </div>
+      </div>
+      <div>
+        <div class="sec-hd">Sentinel Alert Notifications (SMTP &amp; Webhook)</div>
+        <p style="font-size:13px;color:var(--ink-muted);margin-bottom:10px">Send an email or JSON webhook when an untrusted device joins or an IP changes.</p>
+        <label style="display:inline-flex;align-items:center;gap:8px;font-size:13px;font-weight:600;margin-bottom:10px;cursor:pointer">
+          <input id="smtp-enabled" type="checkbox" ${smtp.enabled ? "checked" : ""} /> Enable automatic notifications
+        </label>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-bottom:10px">
+          <div class="field"><label for="smtp-host">SMTP Host</label><input id="smtp-host" type="text" value="${esc(smtp.host)}" placeholder="smtp.example.com" /></div>
+          <div class="field"><label for="smtp-port">Port</label><input id="smtp-port" type="number" value="${esc(smtp.port)}" /></div>
+          <div class="field"><label for="smtp-sec">Security</label>
+            <select id="smtp-sec">
+              <option value="starttls" ${smtp.security === "starttls" ? "selected" : ""}>STARTTLS</option>
+              <option value="ssl" ${smtp.security === "ssl" ? "selected" : ""}>SSL/TLS</option>
+              <option value="none" ${smtp.security === "none" ? "selected" : ""}>None</option>
+            </select>
+          </div>
+          <div class="field"><label for="smtp-user">Username</label><input id="smtp-user" type="text" value="${esc(smtp.username)}" autocomplete="off" /></div>
+          <div class="field"><label for="smtp-pass">Password ${smtp.has_password ? "(saved)" : ""}</label><input id="smtp-pass" type="password" placeholder="${smtp.has_password ? "Leave blank to keep" : "Password"}" autocomplete="off" /></div>
+          <div class="field"><label for="smtp-from">From Address</label><input id="smtp-from" type="text" value="${esc(smtp.from_addr)}" placeholder="lanapp@example.com" /></div>
+          <div class="field"><label for="smtp-to">To Addresses</label><input id="smtp-to" type="text" value="${esc(smtp.to_addrs)}" placeholder="you@example.com" /></div>
+          <div class="field"><label for="smtp-hook">Webhook URL (optional)</label><input id="smtp-hook" type="text" value="${esc(smtp.webhook_url)}" placeholder="https://ntfy.sh/your-topic" /></div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-sm btn-primary" onclick="saveSmtp()">Save Notifications</button>
+          <button class="btn btn-sm" onclick="testSmtp()">Send Test Alert</button>
+          <span id="smtp-out" style="font-size:12px;color:var(--ok)"></span>
+        </div>
+      </div>
+      <div>
+        <div class="sec-hd">MCP Server Endpoint (External AI Agents)</div>
+        <p style="font-size:13px;color:var(--ink-muted);margin-bottom:10px">Streamable HTTP JSON-RPC 2.0 endpoint exposing all <b>${mcp.tools_count}</b> LanApp &amp; Sentinel tools at <span class="mono" style="color:var(--accent)">${esc(mcpUrl)}</span>.</p>
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px">
+          <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:600;cursor:pointer">
+            <input id="mcp-auth" type="checkbox" ${mcp.require_auth ? "checked" : ""} onchange="updateMcp(false)" /> Require X-API-Key / Bearer auth
+          </label>
+          <button class="btn btn-sm" onclick="updateMcp(true)">${mcp.has_key ? "Rotate API Key" : "Generate API Key"}</button>
+          <span id="mcp-out" class="mono" style="font-size:12px;color:var(--ok)"></span>
+        </div>
+        <div class="scroller" style="max-height:120px">{
+  "mcpServers": {
+    "lanapp": { "url": "${esc(mcpUrl)}"${mcp.require_auth ? `, "headers": { "X-API-Key": "<YOUR_KEY>" }` : ""} }
+  }
+}</div>
+      </div>
       <div>
         <div class="sec-hd">Data Retention</div>
         <p style="font-size:13px;color:var(--ink-muted);margin-bottom:10px">Control how long scan records and observation history are kept, and when unseen hosts are flagged as stale.</p>
@@ -2837,6 +2921,74 @@ async function saveEndpoints() {
   const r = await api("POST", "/api/settings", { endpoints: eps });
   $("#test-out").innerHTML = `<span style="color:var(--ok);font-weight:600">Saved</span> (${(r.body.endpoints || []).length} endpoints)`;
 }
+async function saveSchedule() {
+  const body = {
+    mode: $("#sched-mode").value,
+    interval_minutes: parseInt($("#sched-int").value, 10),
+    max_per_day: parseInt($("#sched-max").value, 10),
+  };
+  const r = await api("POST", "/api/schedule", body);
+  if (r.ok && r.body && r.body.schedule) {
+    const sc = r.body.schedule;
+    $("#sched-next").textContent = sc.next_run_ts ? tz(new Date(sc.next_run_ts * 1000).toISOString()) : "Manual only";
+    $("#sched-out").style.color = "var(--ok)";
+    $("#sched-out").textContent = `Saved (${sc.mode})`;
+  } else {
+    $("#sched-out").style.color = "var(--danger)";
+    $("#sched-out").textContent = "Failed to save schedule";
+  }
+}
+
+async function saveSmtp() {
+  const body = {
+    enabled: $("#smtp-enabled").checked,
+    host: $("#smtp-host").value.trim(),
+    port: parseInt($("#smtp-port").value, 10) || 587,
+    security: $("#smtp-sec").value,
+    username: $("#smtp-user").value.trim(),
+    password: $("#smtp-pass").value,
+    from_addr: $("#smtp-from").value.trim(),
+    to_addrs: $("#smtp-to").value.trim(),
+    webhook_url: $("#smtp-hook").value.trim(),
+  };
+  const r = await api("POST", "/api/smtp", body);
+  if (r.ok && r.body && r.body.ok) {
+    $("#smtp-pass").value = "";
+    $("#smtp-out").style.color = "var(--ok)";
+    $("#smtp-out").textContent = "Saved notification settings";
+  } else {
+    $("#smtp-out").style.color = "var(--danger)";
+    $("#smtp-out").textContent = "Failed to save";
+  }
+}
+
+async function testSmtp() {
+  $("#smtp-out").style.color = "var(--ink-muted)";
+  $("#smtp-out").textContent = "Sending test notification...";
+  const r = await api("POST", "/api/smtp/test");
+  const b = r.body || {};
+  if (b.ok) {
+    $("#smtp-out").style.color = "var(--ok)";
+    $("#smtp-out").textContent = `Sent (${[b.sent_email ? "email" : "", b.sent_webhook ? "webhook" : ""].filter(Boolean).join(" + ")})`;
+  } else {
+    $("#smtp-out").style.color = "var(--danger)";
+    $("#smtp-out").textContent = b.error || "Test failed";
+  }
+}
+
+async function updateMcp(rotateKey) {
+  const body = { require_auth: $("#mcp-auth").checked, rotate_key: !!rotateKey };
+  const r = await api("POST", "/api/mcp_info", body);
+  const b = r.body || {};
+  if (b.ok) {
+    $("#mcp-out").style.color = "var(--ok)";
+    $("#mcp-out").textContent = b.generated_key ? `Key (copy now): ${b.generated_key}` : `Saved (auth ${b.mcp.require_auth ? "ON" : "OFF"})`;
+  } else {
+    $("#mcp-out").style.color = "var(--danger)";
+    $("#mcp-out").textContent = "Update failed";
+  }
+}
+
 async function saveRetention() {
   const retention = {
     scan_days: parseInt($("#ret-scan").value, 10),
@@ -3156,6 +3308,51 @@ $("#btn-ack-all").addEventListener("click", async () => {
   loadActivity();
 });
 $("#btn-activity-refresh").addEventListener("click", loadActivity);
+
+async function pollHygiene() {
+  const r = await api("GET", "/api/hygiene");
+  const b = r.body || {};
+  const box = $("#hygiene-status");
+  const btn = $("#btn-hygiene");
+  if (!box || !btn) return;
+  if (b.state === "running") {
+    btn.disabled = true;
+    btn.textContent = "Hygiene Audit Running...";
+    box.style.display = "block";
+    box.innerHTML = `<div class="alert-bar warn"><strong>Passive HTTP Hygiene Audit running (30s bounded capture)...</strong> <button class="alert-pill" onclick="stopHygiene()">Stop</button></div>`;
+    setTimeout(pollHygiene, 2500);
+    return;
+  }
+  btn.disabled = false;
+  btn.textContent = "30s Hygiene Audit";
+  if (b.error) {
+    box.style.display = "block";
+    box.innerHTML = `<div class="alert-bar"><strong>Hygiene Audit:</strong> ${esc(b.error)}</div>`;
+  } else if (b.finished_at) {
+    box.style.display = "block";
+    const n = (b.findings || []).length;
+    box.innerHTML = n
+      ? `<div class="alert-bar"><strong>Hygiene Audit found ${n} plaintext secret(s)</strong> across ${b.packets_inspected || 0} packets (redacted in alerts below).</div>`
+      : `<div class="alert-bar" style="background:var(--ok-bg);border-color:var(--ok-border);color:var(--ok)"><strong>Hygiene Audit clean</strong> · ${b.packets_inspected || 0} HTTP packets inspected (${esc(tz(b.finished_at))}).</div>`;
+    if (n) loadActivity();
+  }
+}
+
+async function stopHygiene() {
+  await api("POST", "/api/hygiene", { action: "stop" });
+  pollHygiene();
+}
+
+$("#btn-hygiene").addEventListener("click", async () => {
+  const r = await api("POST", "/api/hygiene", { action: "start" });
+  if (r.status === 429) {
+    const box = $("#hygiene-status");
+    box.style.display = "block";
+    box.innerHTML = `<div class="alert-bar warn"><strong>Cooldown active:</strong> ${esc((r.body && r.body.error) || "Wait 60s between runs")}</div>`;
+    return;
+  }
+  pollHygiene();
+});
 
 /* ---------- AI PROVIDER MODEL EXPLORER ---------- */
 const PM_DEFAULTS = {
